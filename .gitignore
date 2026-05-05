@@ -1,0 +1,49 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+.venv/
+venv/
+
+# Ambiente
+.env
+.env.local
+.env.*.local
+
+# Certificados / segredos
+*.pfx
+*.pem
+*.key
+fluxo.har
+scraper_web/minerva.pfx
+backend/.venv/
+data/
+
+# IDE
+.vscode/
+.idea/
+.DS_Store
+
+# Artefatos do scraper original (scripts de teste)
+scraper/envelope_enviado.xml
+scraper/resposta_*.xml
+scraper/evento_*.xml
+scraper/wsdl_*.xml
+
+# Uploads do usuario
+uploads/
+*.pdf
+
+# Cache de XMLs S-5002 baixados do eSocial (preserva cota de 10/dia/cert)
+backend/storage/xmls_esocial/
+
+# Node (frontend)
+node_modules/
+.next/
+out/
+
+# Testes
+.pytest_cache/
+.coverage
+htmlcov/

@@ -1,0 +1,94 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: esocial_postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-esocial}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-esocial}
+      POSTGRES_DB: ${POSTGRES_DB:-esocial_conf}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-esocial}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: esocial_redis
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  backend:
+    build: ./backend
+    container_name: esocial_backend
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg2://esocial:esocial@postgres:5432/esocial_conf}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      SECRET_KEY: ${SECRET_KEY:-troque-me-em-producao}
+      FERNET_KEY: ${FERNET_KEY}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      UPLOADS_DIR: /app/data/uploads
+      HARS_DIR: /app/data/hars
+    ports:
+      - "8000:8000"
+    volumes:
+      - uploads_data:/app/data/uploads
+      - hars_data:/app/data/hars
+      # Pasta com XML/PDF de exemplo, usada apenas pelo
+      # `scripts/teste_pipeline_e2e.py` em ambiente de dev. Pode remover
+      # em producao.
+      - ./exemplo:/app/exemplo:ro
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000
+
+  worker:
+    build: ./backend
+    container_name: esocial_worker
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg2://esocial:esocial@postgres:5432/esocial_conf}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      SECRET_KEY: ${SECRET_KEY:-troque-me-em-producao}
+      FERNET_KEY: ${FERNET_KEY}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      UPLOADS_DIR: /app/data/uploads
+      HARS_DIR: /app/data/hars
+    volumes:
+      - uploads_data:/app/data/uploads
+      - hars_data:/app/data/hars
+    command: celery -A app.workers.celery_app worker --loglevel=info -Q conferencia
+
+  frontend:
+    build: ./frontend
+    container_name: esocial_frontend
+
+  nginx:
+    build: ./nginx
+    container_name: esocial_nginx
+    depends_on:
+      - backend
+      - frontend
+    ports:
+      - "80:80"
+
+volumes:
+  postgres_data:
+  uploads_data:
+  hars_data:

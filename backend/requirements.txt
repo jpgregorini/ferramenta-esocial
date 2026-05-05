@@ -1,0 +1,50 @@
+# Web / API
+fastapi==0.115.6
+uvicorn[standard]==0.34.0
+python-multipart==0.0.20
+
+# Pydantic
+pydantic[email]==2.10.4
+pydantic-settings==2.7.1
+email-validator==2.2.0
+
+# Banco de dados
+sqlalchemy==2.0.36
+psycopg2-binary==2.9.10
+alembic==1.14.0
+
+# Autenticação / Segurança
+python-jose[cryptography]==3.3.0
+passlib[bcrypt]==1.7.4
+bcrypt==4.0.1
+cryptography==44.0.0
+
+# Celery / Redis
+celery[redis]==5.4.0
+redis==5.2.1
+
+# Parsing e comunicacao governo (mTLS + SOAP webservices oficiais)
+lxml==5.3.0
+signxml==4.0.3
+requests==2.32.3
+urllib3==2.3.0
+beautifulsoup4==4.12.3
+
+# Parsing PDF
+pdfplumber==0.11.5
+pymupdf==1.25.1
+
+# Logica tabular
+pandas==2.2.3
+
+# IA fallback
+anthropic==0.42.0
+
+# Exportacao
+openpyxl==3.1.5
+reportlab==4.2.5
+
+# Testes
+pytest==8.3.4
+httpx==0.28.1
+pytest-asyncio==0.25.1

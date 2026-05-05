@@ -1,0 +1,75 @@
+# Compose de producao — usado na VM1 (aplicacao).
+# PostgreSQL fica na VM2 — DATABASE_URL configurada no .env.
+services:
+  redis:
+    image: redis:7-alpine
+    container_name: esocial_redis
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  backend:
+    build: ./backend
+    container_name: esocial_backend
+    restart: unless-stopped
+    depends_on:
+      redis:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: ${DATABASE_URL}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      SECRET_KEY: ${SECRET_KEY}
+      FERNET_KEY: ${FERNET_KEY}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      UPLOADS_DIR: /app/data/uploads
+      HARS_DIR: /app/data/hars
+    volumes:
+      - uploads_data:/app/data/uploads
+      - hars_data:/app/data/hars
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000
+
+  worker:
+    build: ./backend
+    container_name: esocial_worker
+    restart: unless-stopped
+    depends_on:
+      redis:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: ${DATABASE_URL}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      SECRET_KEY: ${SECRET_KEY}
+      FERNET_KEY: ${FERNET_KEY}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      UPLOADS_DIR: /app/data/uploads
+      HARS_DIR: /app/data/hars
+    volumes:
+      - uploads_data:/app/data/uploads
+      - hars_data:/app/data/hars
+    command: celery -A app.workers.celery_app worker --loglevel=info -Q conferencia
+
+  frontend:
+    build: ./frontend
+    container_name: esocial_frontend
+    restart: unless-stopped
+
+  nginx:
+    build: ./nginx
+    container_name: esocial_nginx
+    restart: unless-stopped
+    depends_on:
+      - backend
+      - frontend
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - /etc/letsencrypt:/etc/letsencrypt:ro
+      - /var/www/certbot:/var/www/certbot:ro
+
+volumes:
+  uploads_data:
+  hars_data:
