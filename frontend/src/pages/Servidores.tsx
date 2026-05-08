@@ -1,6 +1,7 @@
 import { ChangeEvent, FormEvent, useEffect, useMemo, useState } from "react";
 import { ApiError, apiDelete, apiGet, apiPost, apiPut, apiUpload } from "../api/client";
 import type { Dependente, ImportacaoCsvResultado, Servidor, ServidorListagem } from "../api/tipos";
+import { usePrefeitura } from "../auth/PrefeituraContext";
 import { Badge } from "../components/Badge";
 import { Modal } from "../components/Modal";
 import { Spinner } from "../components/Spinner";
@@ -8,6 +9,7 @@ import { useToast } from "../components/Toast";
 import { aplicarMascaraCpf, cpfValido, formatarCpf, somenteDigitos } from "../utils/cpf";
 
 export function Servidores() {
+  const { selecionada, pronto } = usePrefeitura();
   const [busca, setBusca] = useState("");
   const [buscaDebounced, setBuscaDebounced] = useState("");
   const [pagina, setPagina] = useState(1);
@@ -30,6 +32,10 @@ export function Servidores() {
   }, [buscaDebounced]);
 
   useEffect(() => {
+    if (!selecionada) {
+      setDados({ total: 0, pagina: 1, por_pagina: porPagina, itens: [] });
+      return;
+    }
     setCarregando(true);
     const q = new URLSearchParams({ pagina: String(pagina), por_pagina: String(porPagina) });
     if (buscaDebounced) q.set("busca", buscaDebounced);
@@ -37,7 +43,19 @@ export function Servidores() {
       .then(setDados)
       .catch(() => setDados({ total: 0, pagina: 1, por_pagina: porPagina, itens: [] }))
       .finally(() => setCarregando(false));
-  }, [pagina, buscaDebounced, versao]);
+  }, [pagina, buscaDebounced, versao, selecionada?.id]);
+
+  if (pronto && !selecionada) {
+    return (
+      <div className="space-y-6">
+        <h1 className="text-2xl font-semibold text-slate-800">Servidores</h1>
+        <div className="rounded-md border border-amber-300 bg-amber-50 p-4 text-sm text-amber-900">
+          Cadastre uma prefeitura no menu lateral antes de gerenciar ou
+          importar servidores.
+        </div>
+      </div>
+    );
+  }
 
   const totalPaginas = dados ? Math.max(1, Math.ceil(dados.total / porPagina)) : 1;
 
@@ -387,9 +405,12 @@ function ModalDependentes({ servidor, onFechar }: { servidor: Servidor; onFechar
   );
 }
 
+const PREVIEW_MAX_LINHAS = 10;
+
 function ModalCsv({ onFechar, onImportado }: { onFechar: () => void; onImportado: () => void }) {
   const [arquivo, setArquivo] = useState<File | null>(null);
   const [preview, setPreview] = useState<string[][]>([]);
+  const [totalLinhas, setTotalLinhas] = useState(0);
   const [enviando, setEnviando] = useState(false);
   const [erro, setErro] = useState<string | null>(null);
   const { toast } = useToast();
@@ -400,7 +421,8 @@ function ModalCsv({ onFechar, onImportado }: { onFechar: () => void; onImportado
     setArquivo(f);
     const texto = await f.text();
     const linhas = texto.split(/\r?\n/).filter((l) => l.trim());
-    setPreview(linhas.slice(0, 5).map((l) => l.split(";")));
+    setTotalLinhas(linhas.length);
+    setPreview(linhas.slice(0, PREVIEW_MAX_LINHAS).map((l) => l.split(";")));
   }
 
   async function confirmar() {
@@ -437,26 +459,34 @@ function ModalCsv({ onFechar, onImportado }: { onFechar: () => void; onImportado
           )}
         </div>
         {preview.length > 0 && (
-          <div className="table-wrap">
-            <table className="min-w-full">
-              <thead>
-                <tr>
-                  {cabecalhos.map((c) => (
-                    <th key={c} className="th">{c}</th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody>
-                {preview.map((l, idx) => (
-                  <tr key={idx}>
-                    {cabecalhos.map((_, c) => (
-                      <td key={c} className="td">{l[c] || ""}</td>
+          <>
+            <div className="text-sm text-slate-700">
+              {totalLinhas} {totalLinhas === 1 ? "linha detectada" : "linhas detectadas"}
+              {totalLinhas > preview.length && (
+                <> — pré-visualização das {preview.length} primeiras (todas serão importadas)</>
+              )}
+            </div>
+            <div className="table-wrap max-h-64 overflow-y-auto">
+              <table className="min-w-full">
+                <thead className="sticky top-0 bg-white">
+                  <tr>
+                    {cabecalhos.map((c) => (
+                      <th key={c} className="th">{c}</th>
                     ))}
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                </thead>
+                <tbody>
+                  {preview.map((l, idx) => (
+                    <tr key={idx}>
+                      {cabecalhos.map((_, c) => (
+                        <td key={c} className="td">{l[c] || ""}</td>
+                      ))}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </>
         )}
         {erro && <div className="rounded border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">{erro}</div>}
         <div className="flex justify-end gap-2">

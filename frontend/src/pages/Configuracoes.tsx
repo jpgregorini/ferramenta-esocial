@@ -7,6 +7,7 @@ import type {
   HarCandidato,
   HarInspecao,
 } from "../api/tipos";
+import { usePrefeitura } from "../auth/PrefeituraContext";
 import { Badge } from "../components/Badge";
 import { Modal } from "../components/Modal";
 import { Spinner } from "../components/Spinner";
@@ -14,6 +15,7 @@ import { useToast } from "../components/Toast";
 import { formatarData, formatarMoeda, diasAte, hojeIso } from "../utils/format";
 
 export function Configuracoes() {
+  const { selecionada, pronto } = usePrefeitura();
   const [cert, setCert] = useState<Certificado | null>(null);
   const [har, setHar] = useState<Har | null>(null);
   const [deducao, setDeducao] = useState<DeducaoResponse | null>(null);
@@ -23,10 +25,28 @@ export function Configuracoes() {
   const [versao, setVersao] = useState(0);
 
   useEffect(() => {
+    if (!selecionada) {
+      setCert(null);
+      setHar(null);
+      setDeducao(null);
+      return;
+    }
     apiGet<Certificado | null>("/api/configuracoes/certificado").then(setCert).catch(() => setCert(null));
     apiGet<Har | null>("/api/configuracoes/har").then(setHar).catch(() => setHar(null));
     apiGet<DeducaoResponse>("/api/configuracoes/deducao-dependente").then(setDeducao).catch(() => {});
-  }, [versao]);
+  }, [versao, selecionada?.id]);
+
+  if (pronto && !selecionada) {
+    return (
+      <div className="space-y-6 max-w-4xl">
+        <h1 className="text-2xl font-semibold text-slate-800">Configurações</h1>
+        <div className="rounded-md border border-amber-300 bg-amber-50 p-4 text-sm text-amber-900">
+          Cadastre uma prefeitura no menu lateral antes de configurar o
+          certificado, o HAR e a dedução por dependente.
+        </div>
+      </div>
+    );
+  }
 
   const dias = cert ? diasAte(cert.valido_ate) : null;
   const tomCert = dias === null ? "cinza" : dias < 0 ? "vermelho" : dias <= 30 ? "amarelo" : "verde";

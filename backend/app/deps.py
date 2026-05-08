@@ -98,7 +98,10 @@ def get_prefeitura_atual(
     if not prefeitura_id:
         raise HTTPException(
             status_code=400,
-            detail="prefeitura_id obrigatorio para usuario de escritorio",
+            detail=(
+                "Selecione uma prefeitura no menu lateral antes de continuar. "
+                "Se ainda nao houver prefeituras cadastradas, cadastre uma na sidebar."
+            ),
         )
     prefeitura = (
         db.query(Prefeitura)

@@ -42,6 +42,16 @@ backend/storage/xmls_esocial/
 node_modules/
 .next/
 out/
+frontend/dist/
+
+# Build cache do TypeScript / Vite (gerados, nao versionar)
+*.tsbuildinfo
+frontend/vite.config.js
+frontend/vite.config.d.ts
+
+# Estado local do Claude Code (especifico da maquina do dev)
+.claude/settings.local.json
+.claude/scheduled_tasks.lock
 
 # Testes
 .pytest_cache/
