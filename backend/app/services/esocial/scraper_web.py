@@ -258,20 +258,67 @@ def _id_evento_da_url(url: str) -> str:
     return match.group(1) if match else ""
 
 
-def _eh_resposta_de_login(url: str, text: str) -> bool:
+def _motivo_resposta_de_login(url: str, text: str) -> str | None:
+    """Devolve uma string descrevendo *por que* a resposta foi classificada
+    como pagina de login, ou None se nao for.
+
+    Usado por `_eh_resposta_de_login` (boolean) e pelo logger de diagnostico,
+    que precisa saber qual check disparou — o de redirect (forte) ou o de
+    substring no corpo (fraco, historicamente sujeito a falso positivo).
+    """
     parsed = urlparse(url)
     # Redirecionou para dominio de autenticacao (caso normal de sessao expirada)
     if parsed.netloc.endswith("login.esocial.gov.br"):
-        return True
+        return f"redirect-para-login.esocial.gov.br url_final={url}"
     if parsed.netloc.endswith("acesso.gov.br"):
-        return True
+        return f"redirect-para-acesso.gov.br url_final={url}"
     # Servidor retornou 200 mas o conteudo e uma pagina de login
     # (portais que nao redirecionam mas servem a tela de login inline)
     # Nota: o check amplo "gov.br + entrar" foi removido — causa falso positivo
     # em paginas autenticadas que trazem "Entrar com gov.br" no cabecalho
-    # padrao do design system gov.br.
+    # padrao do design system gov.br. A heuristica abaixo ainda pode pegar
+    # links de logout / referencias em JS — por isso o helper devolve o
+    # snippet, que o logger usa pra distinguir falso positivo no campo.
     lowered = (text or "")[:5000].lower()
-    return "login.esocial.gov.br" in lowered
+    idx = lowered.find("login.esocial.gov.br")
+    if idx >= 0:
+        bruto = text or ""
+        contexto = bruto[max(0, idx - 80) : idx + 100]
+        contexto_limpo = " ".join(contexto.split())
+        return f"substring-no-corpo snippet={contexto_limpo!r}"
+    return None
+
+
+def _eh_resposta_de_login(url: str, text: str) -> bool:
+    return _motivo_resposta_de_login(url, text) is not None
+
+
+def _logar_resposta_suspeita_de_login(
+    contexto: str,
+    *,
+    url_final: str,
+    status: int,
+    body: str,
+    motivo: str,
+) -> None:
+    """Log de diagnostico antes de levantar SessionExpired.
+
+    Nao loga cookie nem HAR — so url final, status, titulo e o motivo
+    (que inclui um snippet curto quando o disparo veio do corpo). O alvo
+    e descobrir se estamos caindo em falso positivo da heuristica de
+    substring vs. redirect real para o dominio de login.
+    """
+    titulo = ""
+    try:
+        soup = BeautifulSoup(body or "", "html.parser")
+        if soup.title and soup.title.string:
+            titulo = soup.title.string.strip()[:200]
+    except Exception:  # noqa: BLE001
+        pass
+    logger.warning(
+        "[diag-session] %s | HTTP=%d url_final=%s titulo=%r motivo=%s",
+        contexto, status, url_final, titulo, motivo,
+    )
 
 
 def _parece_sem_resultado(html: str) -> bool:
@@ -324,7 +371,15 @@ def _validar_template_contra_pagina_viva(template: dict[str, Any], live_html: st
 
 
 def _validar_resposta_da_consulta(response_url: str, status: int, html: str) -> None:
-    if _eh_resposta_de_login(response_url, html):
+    motivo = _motivo_resposta_de_login(response_url, html)
+    if motivo is not None:
+        _logar_resposta_suspeita_de_login(
+            "POST consulta totalizador",
+            url_final=response_url,
+            status=status,
+            body=html,
+            motivo=motivo,
+        )
         raise SessionExpired("Cookie/sessao expirado ou perfil de procurador nao selecionado.")
     if status >= 500 or _parece_erro_servidor(html):
         raise HarTemplateChanged(
@@ -500,8 +555,23 @@ def keep_alive_sessao(sessao: requests.Session, referer: str, timeout: int = 30)
     duracao = time.monotonic() - t0
     location = response.headers.get("location", "")
     if response.status_code in {301, 302, 303, 307, 308} and "login.esocial.gov.br" in location:
+        _logar_resposta_suspeita_de_login(
+            "keep-alive",
+            url_final=response.url,
+            status=response.status_code,
+            body="",
+            motivo=f"redirect-via-Location header location={location}",
+        )
         raise SessionExpired("Cookie expirado no keep-alive.")
-    if _eh_resposta_de_login(response.url, response.text):
+    motivo_keepalive = _motivo_resposta_de_login(response.url, response.text)
+    if motivo_keepalive is not None:
+        _logar_resposta_suspeita_de_login(
+            "keep-alive",
+            url_final=response.url,
+            status=response.status_code,
+            body=response.text,
+            motivo=motivo_keepalive,
+        )
         raise SessionExpired("Cookie expirado no keep-alive.")
     logger.info("Keep-alive HTTP %d em %.2fs", response.status_code, duracao)
     return duracao
@@ -550,7 +620,15 @@ def _obter_pagina_totalizador(
         headers={"Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"},
     )
     duracao = time.monotonic() - t0
-    if _eh_resposta_de_login(page_response.url, page_response.text):
+    motivo = _motivo_resposta_de_login(page_response.url, page_response.text)
+    if motivo is not None:
+        _logar_resposta_suspeita_de_login(
+            "GET pagina totalizador",
+            url_final=page_response.url,
+            status=page_response.status_code,
+            body=page_response.text,
+            motivo=motivo,
+        )
         raise SessionExpired("Cookie expirado ao abrir a pagina do totalizador.")
     page_response.raise_for_status()
     _validar_template_contra_pagina_viva(template, page_response.text)
@@ -656,7 +734,15 @@ def baixar_xmls_s5002_web(
         )
         duracao_dl = time.monotonic() - t0
         preview = download_response.content[:2000].decode("utf-8", errors="replace")
-        if _eh_resposta_de_login(download_response.url, preview):
+        motivo_dl = _motivo_resposta_de_login(download_response.url, preview)
+        if motivo_dl is not None:
+            _logar_resposta_suspeita_de_login(
+                "GET DownloadEvento",
+                url_final=download_response.url,
+                status=download_response.status_code,
+                body=preview,
+                motivo=motivo_dl,
+            )
             raise SessionExpired("Cookie expirado ao baixar XML.")
         download_response.raise_for_status()
 

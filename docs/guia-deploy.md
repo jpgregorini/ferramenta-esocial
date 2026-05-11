@@ -7,35 +7,48 @@
 
 ```
 Usuário (navegador)
-        │  HTTPS
+        │  HTTPS (certificado Cloudflare publico)
         ▼
-  ┌─────────────┐
-  │  Cloudflare │  — gerencia DNS, SSL e CDN
-  └──────┬──────┘
-         │  HTTPS (certificado Origin do Cloudflare)
-         ▼
-  ┌─────────────────────────────────┐
-  │  AWS Lightsail — Ubuntu 22.04   │
-  │  ┌──────────────────────────┐   │
-  │  │  nginx (porta 80 + 443)  │   │
-  │  │  frontend (React)        │   │
-  │  │  backend (FastAPI)       │   │
-  │  │  worker (Celery)         │   │
-  │  │  redis                   │   │
-  │  └──────────────────────────┘   │
-  └─────────────┬───────────────────┘
-                │  porta 5432 (VPC privada)
-                ▼
-  ┌─────────────────────────────────┐
-  │  AWS RDS — PostgreSQL 16        │
-  │  (banco de dados gerenciado)    │
-  └─────────────────────────────────┘
+  ┌─────────────────────────────────────────┐
+  │  Cloudflare (DNS + WAF + CDN + SSL)     │
+  │  Modo SSL: Full (strict)                │
+  └────────────────────┬────────────────────┘
+                       │  HTTPS (Cloudflare Origin Cert, 15 anos)
+                       │  /etc/cloudflare-ssl/cert.pem + key.pem
+                       ▼
+  ┌─────────────────────────────────────────────────────┐
+  │  AWS Lightsail — Ubuntu 22.04                       │
+  │  IP estatico (apenas Cloudflare consegue alcançar)  │
+  │                                                     │
+  │  Stack Docker (docker-compose.prod.yml):            │
+  │  ┌─────────────────────────────────────────────┐   │
+  │  │  nginx        80/443, termina SSL           │   │
+  │  │     │                                        │   │
+  │  │     ├─→ frontend (nginx servindo React)     │   │
+  │  │     └─→ backend  (FastAPI/uvicorn :8000)    │   │
+  │  │                                              │   │
+  │  │  worker (Celery, queue: conferencia)         │   │
+  │  │  redis  (broker do Celery)                   │   │
+  │  └─────────────────────────────────────────────┘   │
+  └─────────────────────┬───────────────────────────────┘
+                        │  porta 5432 (VPC AWS)
+                        ▼
+  ┌─────────────────────────────────────────┐
+  │  AWS RDS — PostgreSQL 16 (gerenciado)   │
+  │  Backups automaticos, multi-AZ          │
+  └─────────────────────────────────────────┘
 ```
 
 **Por que essa arquitetura?**
-- **Cloudflare** protege contra ataques DDoS, oculta o IP real do Lightsail, e gerencia o SSL para os visitantes.
-- **Lightsail** é mais barato que EC2 para cargas de trabalho previsíveis e inclui IP estático, DNS e firewall simplificado.
-- **RDS** gerencia backups automáticos, patches e alta disponibilidade do banco de dados sem você precisar configurar nada no servidor.
+- **Cloudflare** protege contra DDoS, oculta o IP real do Lightsail e termina TLS para o visitante. O certificado Origin do Cloudflare na VM é válido por 15 anos — não precisa do certbot/Let's Encrypt.
+- **Lightsail** é mais barato que EC2 para cargas previsíveis e inclui IP estático e firewall simplificado.
+- **RDS** gerencia backups automáticos, patches e alta disponibilidade do banco. Postgres **não roda na VM** — toda persistência vai pro RDS via `DATABASE_URL`.
+
+**Volumes Docker persistentes na VM:**
+- `uploads_data` → `/app/data/uploads` (PDFs de ficha financeira)
+- `hars_data` → `/app/data/hars` (HARs de cada tenant para o scraper web)
+
+Backups desses volumes não são automáticos — precisam ser feitos manualmente (ver seção 7).
 
 ---
 
@@ -317,8 +330,8 @@ Esperado: algo como `Docker version 26.x.x` e `Docker Compose version v2.x.x`.
 
 ```bash
 # Clonar o repositório (substitua pela URL do seu repositório)
-git clone https://github.com/SEU_USUARIO/ferramentaesocial.git /srv/esocial
-cd /srv/esocial
+git clone https://github.com/SEU_USUARIO/ferramentaesocial.git ~/ferramenta-esocial
+cd ~/ferramenta-esocial
 
 # Verificar que os arquivos estão lá
 ls -la
@@ -327,7 +340,7 @@ ls -la
 Se o repositório for **privado**, você vai precisar de um Personal Access Token do GitHub:
 ```bash
 # Use a URL com token:
-git clone https://SEU_TOKEN@github.com/SEU_USUARIO/ferramentaesocial.git /srv/esocial
+git clone https://SEU_TOKEN@github.com/SEU_USUARIO/ferramentaesocial.git ~/ferramenta-esocial
 
 # Ou configure uma chave SSH no Lightsail:
 ssh-keygen -t ed25519 -C "lightsail-esocial"
@@ -363,54 +376,49 @@ sudo chown root:root /etc/cloudflare-ssl/cert.pem /etc/cloudflare-ssl/key.pem
 
 ### 4.4 Atualizar o nginx.conf para usar o certificado Cloudflare
 
-O arquivo `nginx/nginx.conf` no repositório já tem a configuração de HTTPS, mas aponta para caminhos do Certbot. Precisamos ajustar para o certificado Cloudflare.
+O `nginx/nginx.conf` versionado no repositório aponta para caminhos do Let's Encrypt (configuração histórica). Em produção, usamos o **Origin Certificate da Cloudflare**, montado em `/etc/cloudflare-ssl/`. Substitua o arquivo pelo conteúdo abaixo — esse é o conteúdo **idêntico ao que está rodando hoje** em `vefagos.com.br`.
 
-Edite o arquivo `nginx/nginx.conf` no servidor:
 ```bash
-sudo nano /srv/esocial/nginx/nginx.conf
+nano ~/ferramenta-esocial/nginx/nginx.conf
 ```
 
-Substitua o conteúdo completo por:
+Substitua tudo por:
 
 ```nginx
 server {
     listen 80;
     server_name vefagos.com.br www.vefagos.com.br;
 
-    # Redirecionar HTTP para HTTPS
-    location / {
-        return 301 https://$host$request_uri;
-    }
+    # Atras do Cloudflare, redirecionar HTTP -> HTTPS
+    return 301 https://$host$request_uri;
 }
 
 server {
     listen 443 ssl;
     server_name vefagos.com.br www.vefagos.com.br;
 
-    # Certificado Origin do Cloudflare (montado via volume no docker-compose.prod.yml)
+    # Certificado Origin emitido pela Cloudflare (validade longa, ate 15 anos)
     ssl_certificate     /etc/cloudflare-ssl/cert.pem;
     ssl_certificate_key /etc/cloudflare-ssl/key.pem;
-    ssl_protocols TLSv1.2 TLSv1.3;
-    ssl_ciphers HIGH:!aNULL:!MD5;
-    ssl_prefer_server_ciphers on;
+    ssl_protocols       TLSv1.2 TLSv1.3;
+    ssl_ciphers         HIGH:!aNULL:!MD5;
 
-    # Preservar o IP real do visitante (Cloudflare encaminha via CF-Connecting-IP)
-    real_ip_header CF-Connecting-IP;
-
-    # Frontend (React)
+    # Frontend (React build servido pelo nginx interno do servico frontend)
     location / {
         proxy_pass http://frontend:80;
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header Host              $host;
+        proxy_set_header X-Real-IP         $remote_addr;
+        proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
     }
 
-    # API (FastAPI)
+    # API (FastAPI). client_max_body_size 51M acomoda PDFs grandes da ficha financeira.
     location /api/ {
         proxy_pass http://backend:8000;
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header Host              $host;
+        proxy_set_header X-Real-IP         $remote_addr;
+        proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
         client_max_body_size 51M;
     }
 }
@@ -418,17 +426,77 @@ server {
 
 Salve com `Ctrl+O`, `Enter`, `Ctrl+X`.
 
-### 4.5 Atualizar docker-compose.prod.yml para montar o certificado
+> **Melhoria opcional (não está em produção hoje):** se quiser que `X-Real-IP` carregue o IP do visitante real em vez do IP do Cloudflare, adicione `real_ip_header CF-Connecting-IP;` dentro do bloco 443 e configure `set_real_ip_from` com os ranges do Cloudflare. Sem isso, todos os logs do nginx e do FastAPI mostram IPs do edge da Cloudflare (~104.21.x.x), não o do visitante final.
 
-O arquivo `docker-compose.prod.yml` no repositório monta caminhos do Let's Encrypt. Ajuste o serviço `nginx` para usar os caminhos do certificado Cloudflare:
+### 4.5 Atualizar docker-compose.prod.yml com o estado canônico de produção
+
+O `docker-compose.prod.yml` versionado no repositório monta `/etc/letsencrypt` e `/var/www/certbot` (configuração histórica). Em produção, montamos apenas `/etc/cloudflare-ssl`. Substitua o arquivo pelo conteúdo abaixo — esse é o conteúdo **idêntico ao que está rodando hoje** em `vefagos.com.br`.
 
 ```bash
-nano /srv/esocial/docker-compose.prod.yml
+nano ~/ferramenta-esocial/docker-compose.prod.yml
 ```
 
-Localize o serviço `nginx` e substitua os volumes:
+Substitua tudo por:
 
 ```yaml
+# Compose de producao — usado na VM Lightsail (aplicacao).
+# Postgres fica no AWS RDS (gerenciado, externo). DATABASE_URL configurada no .env.
+services:
+  redis:
+    image: redis:7-alpine
+    container_name: esocial_redis
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  backend:
+    build: ./backend
+    container_name: esocial_backend
+    restart: unless-stopped
+    depends_on:
+      redis:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: ${DATABASE_URL}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      SECRET_KEY: ${SECRET_KEY}
+      FERNET_KEY: ${FERNET_KEY}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      UPLOADS_DIR: /app/data/uploads
+      HARS_DIR: /app/data/hars
+    volumes:
+      - uploads_data:/app/data/uploads
+      - hars_data:/app/data/hars
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000
+
+  worker:
+    build: ./backend
+    container_name: esocial_worker
+    restart: unless-stopped
+    depends_on:
+      redis:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: ${DATABASE_URL}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      SECRET_KEY: ${SECRET_KEY}
+      FERNET_KEY: ${FERNET_KEY}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      UPLOADS_DIR: /app/data/uploads
+      HARS_DIR: /app/data/hars
+    volumes:
+      - uploads_data:/app/data/uploads
+      - hars_data:/app/data/hars
+    command: celery -A app.workers.celery_app worker --loglevel=info -Q conferencia
+
+  frontend:
+    build: ./frontend
+    container_name: esocial_frontend
+    restart: unless-stopped
+
   nginx:
     build: ./nginx
     container_name: esocial_nginx
@@ -441,21 +509,27 @@ Localize o serviço `nginx` e substitua os volumes:
       - "443:443"
     volumes:
       - /etc/cloudflare-ssl:/etc/cloudflare-ssl:ro
+
+volumes:
+  uploads_data:
+  hars_data:
 ```
 
 Salve e feche.
+
+> **Por que essa é a única fonte de verdade:** se o conteúdo do compose ou do nginx.conf na VM divergir do que está aqui (ou no repositório), você vai esbarrar exatamente no problema que travou o sistema com o erro "Web server is down" (Cloudflare 521): o nginx tenta carregar um cert que não existe, o container morre em loop e o Cloudflare não consegue completar o handshake TCP. Manter os dois arquivos versionados e idênticos à VM evita esse trilho.
 
 ### 4.6 Criar o arquivo .env
 
 Este arquivo contém todas as variáveis de ambiente da aplicação. **Nunca commite esse arquivo no GitHub.**
 
 ```bash
-cd /srv/esocial
+cd ~/ferramenta-esocial
 
 # Gerar SECRET_KEY e FERNET_KEY automaticamente
 SECRET_KEY=$(openssl rand -hex 32)
-FERNET_KEY=$(docker run --rm python:3.12-slim python -c \
-  "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())")
+FERNET_KEY=$(docker run --rm python:3.12-slim sh -c \
+  "pip install -q cryptography && python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())')"
 
 # Criar o arquivo .env
 cat > .env <<EOF
@@ -503,7 +577,7 @@ chmod 600 .env
 ### 5.1 Primeiro build
 
 ```bash
-cd /srv/esocial
+cd ~/ferramenta-esocial
 
 # Build de todas as imagens (pode levar 5-10 minutos na primeira vez)
 docker compose -f docker-compose.prod.yml build
@@ -535,9 +609,13 @@ esocial_redis       Up (healthy)
 
 Se algum serviço estiver com `Exit` ou `Restarting`:
 ```bash
-# Ver logs do serviço com problema (substitua esocial_backend pelo nome do serviço)
-docker compose -f docker-compose.prod.yml logs esocial_backend --tail=50
+# Atencao: docker compose logs usa o NOME DO SERVICO (backend, nginx, ...),
+# nao o container_name (esocial_backend, esocial_nginx, ...).
+docker compose -f docker-compose.prod.yml logs backend --tail=50
+docker compose -f docker-compose.prod.yml logs nginx --tail=50
 ```
+
+**Container parou e nao aparece mais em `ps`?** Use `ps -a` para ver containers em estado `Exited`. Veja a seção de Solução de Problemas no fim do guia para o caso "Web server is down" / Cloudflare 521.
 
 ### 5.3 Rodar as migrações do banco de dados
 
@@ -593,16 +671,36 @@ Você deve ver a tela de login do sistema. Faça login com `admin@vefagos.com.br
 Sempre que você fizer `git push` de novas versões, atualize o servidor assim:
 
 ```bash
-cd /srv/esocial
+cd ~/ferramenta-esocial
 
-# Baixar as mudanças do GitHub
+# 1. Baixar as mudanças do GitHub
 git pull origin main
 
-# Rebuild e restart
+# 2. Confirme que nada local divergiu (nginx.conf e compose devem estar limpos)
+git status
+
+# 3. Rebuild e restart
 docker compose -f docker-compose.prod.yml up -d --build
 
-# Rodar migrações (só faz algo se houver migração nova)
+# 4. Confirmar que tudo subiu (use -a para ver containers Exited tambem)
+docker compose -f docker-compose.prod.yml ps -a
+
+# 5. Rodar migrações (só faz algo se houver migração nova)
 docker compose -f docker-compose.prod.yml exec backend alembic upgrade head
+```
+
+**Avisar usuários:** o frontend é build-time (estáticos servidos pelo nginx do container `frontend`). Quem está com a aba aberta continua executando o JS antigo até dar reload — peça para o escritório fazer **Ctrl+Shift+R** após cada deploy.
+
+**Se algum container ficar em `Exited` ou `Restarting` depois do `up`:**
+```bash
+docker compose -f docker-compose.prod.yml logs <servico> --tail=80
+docker compose -f docker-compose.prod.yml up -d --force-recreate --build <servico>
+```
+
+**Se quiser zero risco de container preso em estado antigo (sacrifica ~30s de downtime):**
+```bash
+docker compose -f docker-compose.prod.yml down
+docker compose -f docker-compose.prod.yml up -d --build
 ```
 
 ### 6.2 Ver logs em tempo real
@@ -663,7 +761,7 @@ sudo reboot
 
 Após o reboot (aguarde 2 minutos):
 ```bash
-cd /srv/esocial
+cd ~/ferramenta-esocial
 docker compose -f docker-compose.prod.yml up -d
 ```
 
@@ -689,6 +787,35 @@ git status
 
 Nunca deve aparecer `.env`, `*.pfx`, `fluxo.har` na lista de arquivos não rastreados que foram adicionados ao stage. O `.gitignore` do projeto já bloqueia esses arquivos.
 
+### 7.5 Manter o repositório como fonte de verdade de produção
+
+A regra de ouro: **o conteúdo de `nginx/nginx.conf` e `docker-compose.prod.yml` no repositório deve ser idêntico ao que roda na VM.** Edições manuais na VM se perdem em rebuilds e em git pulls — e quando se perdem, o sistema cai com 521 (caso real que travou produção em 2026-05-08).
+
+Para auditar periodicamente:
+
+```bash
+# Na VM
+cd ~/ferramenta-esocial
+git status                                 # nao deve listar nginx.conf nem compose como modificados
+git diff nginx/nginx.conf                  # deve estar vazio
+git diff docker-compose.prod.yml           # deve estar vazio
+```
+
+Se aparecer alguma diferença, escolha um caminho:
+1. **A diferença é certa** — commit e push:
+   ```bash
+   git add nginx/nginx.conf docker-compose.prod.yml
+   git commit -m "infra: alinhar arquivos com estado de producao"
+   git push
+   ```
+2. **A diferença é errada** — restaurar do repositório:
+   ```bash
+   git checkout HEAD -- nginx/nginx.conf docker-compose.prod.yml
+   docker compose -f docker-compose.prod.yml up -d --force-recreate --build
+   ```
+
+Em qualquer caso, **nunca deixe a VM divergir silenciosamente do repositório**.
+
 ---
 
 ## Resumo de Valores Importantes
@@ -708,20 +835,62 @@ Anote esses valores em local seguro (ex: gerenciador de senhas):
 
 ## Solução de Problemas Comuns
 
-**"Site não abre / ERR_CONNECTION_REFUSED"**
+### "Web server is down" / Cloudflare error 521
+
+Cloudflare mostra a página "Web server is down" com host marcado em vermelho. Significa que o Cloudflare conseguiu fazer DNS mas **não conseguiu abrir TCP** no nginx da VM. Quase sempre é o container nginx em loop de crash.
+
+```bash
+# 1. Ver containers parados (sem -a, ps esconde os Exited)
+docker compose -f docker-compose.prod.yml ps -a
+
+# 2. Logs do nginx
+docker compose -f docker-compose.prod.yml logs nginx --tail=80
+
+# 3. Forçar recriacao
+docker compose -f docker-compose.prod.yml up -d --force-recreate --build nginx
+
+# 4. Ainda fala "cannot load certificate"? Confirme o volume:
+sudo ls -la /etc/cloudflare-ssl/                   # cert.pem e key.pem devem existir
+docker inspect esocial_nginx --format '{{ json .Mounts }}' | python3 -m json.tool
+```
+
+**Causa raiz frequente:** o `nginx/nginx.conf` ou o `docker-compose.prod.yml` na VM diverge do que está no repositório. Por exemplo, alguém edita o nginx.conf manualmente apontando pra `/etc/cloudflare-ssl/cert.pem` mas esquece de adicionar o volume no compose. Resultado: o nginx rebuilda, tenta ler o cert, não acha, morre. Solução estrutural: garantir que os arquivos versionados (4.4 e 4.5 deste guia) refletem exatamente o estado da VM.
+
+### "Site não abre / ERR_CONNECTION_REFUSED"
 - Verifique se os serviços Docker estão rodando: `docker compose -f docker-compose.prod.yml ps`
 - Verifique se o firewall do Lightsail tem as portas 80 e 443 abertas
 - Verifique se o DNS do Cloudflare aponta para o IP correto
+- Confirme que o Cloudflare está em modo **proxied** (nuvem laranja), não DNS only
 
-**"Bad Gateway" (502)**
+### "Bad Gateway" (502)
 - O nginx está rodando mas o backend não. Veja: `docker compose -f docker-compose.prod.yml logs backend`
-- Geralmente causado por erro na variável `DATABASE_URL` no `.env`
+- Geralmente causado por erro na variável `DATABASE_URL` no `.env` (endpoint RDS errado, senha errada, security group bloqueando)
 
-**"SSL_ERROR_RX_RECORD_TOO_LONG" ou aviso de certificado**
-- Certifique-se que o modo SSL no Cloudflare está em "Full (strict)"
-- Certifique-se que o nginx usa os caminhos corretos do certificado
+### "SSL_ERROR_RX_RECORD_TOO_LONG" ou aviso de certificado
+- Certifique-se que o modo SSL no Cloudflare está em **Full (strict)** (não "Flexible" e não "Full")
+- Confirme `docker compose -f docker-compose.prod.yml exec nginx nginx -t`
 
-**"Connection refused" ao banco de dados**
+### "Connection refused" ao banco de dados
 - Verifique o endpoint RDS no `.env`
 - Verifique se o security group do RDS permite conexão do IP do Lightsail na porta 5432
-- No Lightsail: `telnet SEU_ENDPOINT_RDS 5432` — se não conectar, é problema de security group
+- Na VM: `nc -vz SEU_ENDPOINT_RDS 5432` — se não conectar, é problema de security group
+
+### Container `esocial_postgres` aparece sem estar declarado no compose
+
+Sintoma: `docker compose -f docker-compose.prod.yml ps` lista `esocial_postgres` mesmo o `.prod.yml` não declarando esse serviço. Causa: alguém rodou em algum momento `docker compose -f docker-compose.yml up` (o de dev, que tem postgres) na mesma pasta. O Compose project name vem do nome da pasta, então o container fica "preso" ao projeto.
+
+```bash
+# Confirmar se ele esta sendo usado pela aplicacao (deve ser nao — DATABASE_URL aponta pro RDS)
+docker compose -f docker-compose.prod.yml exec backend env | grep DATABASE_URL
+
+# Se nao esta em uso, remover de vez
+docker stop esocial_postgres && docker rm esocial_postgres
+```
+
+Isso libera ~100-200 MB de RAM e a porta 5432 (que estava sendo publicada na 0.0.0.0:5432, o que é potencialmente um vetor de ataque mesmo com o firewall do Lightsail bloqueando).
+
+### `docker compose up -d --build` não pega minhas mudanças
+
+- Confirme que você fez `git pull` no diretório do projeto. O `--build` rebuilda a imagem com o que está **no diretório local** — se o código novo está só no GitHub e você não pulou, o build vai usar o código antigo.
+- Confirme que o `git pull` não criou conflito silencioso. Edições manuais não commitadas no `nginx.conf` ou no `docker-compose.prod.yml` impedem o pull de aplicar mudanças nesses arquivos.
+- Use `docker compose -f docker-compose.prod.yml up -d --force-recreate --build` para forçar reconstrução.
